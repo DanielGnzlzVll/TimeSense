@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>TimeSense · Hora de comer</title>
+<style>
+  :root {
+    --bg: #fff8ec; --ink: #2b2118; --muted: #7a6a58; --accent: #e8743b;
+    --good: #3f9a5a; --warn: #d9a21b; --bad: #c8452f; --card: #ffffff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--ink);
+    display: flex; flex-direction: column; align-items: center;
+    padding: 24px 16px; gap: 20px; transition: background .4s;
+  }
+  body.flash { background: #ffd9a8; }
+  h1 { margin: 0; font-size: 28px; }
+  .clock {
+    font-variant-numeric: tabular-nums; font-weight: 800;
+    font-size: clamp(72px, 22vw, 200px); line-height: 1; letter-spacing: -2px;
+  }
+  .sub { color: var(--muted); font-size: 20px; text-align: center; min-height: 1.4em; }
+  .message {
+    font-size: clamp(26px, 6vw, 48px); font-weight: 700; text-align: center;
+    color: var(--accent); min-height: 2.6em; max-width: 900px;
+  }
+  .bar { width: min(900px, 100%); height: 22px; background: #eadfcd; border-radius: 11px; overflow: hidden; }
+  .bar > div { height: 100%; width: 100%; background: var(--good); transition: width 1s linear, background .5s; }
+  .buttons { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+  button {
+    font: inherit; font-size: 22px; font-weight: 700; border: 0; border-radius: 16px;
+    padding: 16px 28px; cursor: pointer; background: var(--accent); color: #fff; min-width: 140px;
+  }
+  button.secondary { background: #d8ccb9; color: var(--ink); }
+  button:disabled { opacity: .4; cursor: default; }
+  details { width: min(900px, 100%); background: var(--card); border-radius: 16px; padding: 12px 18px; }
+  summary { font-size: 20px; font-weight: 700; cursor: pointer; }
+  .grid { display: grid; grid-template-columns: 1fr; gap: 14px; margin-top: 14px; }
+  label { display: flex; flex-direction: column; gap: 6px; font-size: 17px; color: var(--muted); }
+  input, select, textarea { font: inherit; font-size: 18px; padding: 10px; border: 1px solid #d8ccb9; border-radius: 10px; color: var(--ink); }
+  textarea { min-height: 120px; }
+  .row { display: flex; gap: 10px; align-items: center; color: var(--ink); }
+  .row input { width: auto; }
+  @media (min-width: 700px) { .grid { grid-template-columns: 1fr 1fr; } .full { grid-column: 1 / -1; } }
+</style>
+</head>
+<body>
+  <h1>🍽️ Hora de comer</h1>
+  <div class="clock" id="clock">30:00</div>
+  <div class="bar"><div id="bar"></div></div>
+  <div class="sub" id="sub">Pulsa «Empezar» cuando se siente a la mesa.</div>
+  <div class="message" id="message"></div>
+
+  <div class="buttons">
+    <button id="start">Empezar</button>
+    <button id="pause" class="secondary" disabled>Pausa</button>
+    <button id="stop" class="secondary" disabled>Terminar</button>
+    <button id="test" class="secondary">Probar voz</button>
+  </div>
+
+  <details id="settings">
+    <summary>⚙️ Ajustes</summary>
+    <div class="grid">
+      <label>Nombre del niño (opcional)
+        <input id="name" type="text" placeholder="Ej.: Tomás">
+      </label>
+      <label>Duración de la comida (minutos)
+        <input id="duration" type="number" min="1" max="180" step="1">
+      </label>
+      <label>Avisar cada (minutos)
+        <input id="interval" type="number" min="0.5" max="60" step="0.5">
+      </label>
+      <label>Voz
+        <select id="voice"></select>
+      </label>
+      <label>Velocidad de la voz
+        <input id="rate" type="range" min="0.6" max="1.4" step="0.05">
+      </label>
+      <label class="row"><input id="announceRemaining" type="checkbox"> Decir cuántos minutos quedan</label>
+      <label class="full">Frases de aviso (una por línea, se van turnando)
+        <textarea id="phrases"></textarea>
+      </label>
+    </div>
+  </details>
+
+<script>
+const DEFAULTS = {
+  name: "",
+  duration: 30,
+  interval: 5,
+  rate: 0.95,
+  voice: "",
+  announceRemaining: true,
+  phrases: [
+    "¡Vamos, a comer! Se está acabando el tiempo.",
+    "¡Ánimo, sigue comiendo! El tiempo vuela.",
+    "¡Otro bocado! Ya queda menos tiempo.",
+    "¡Tú puedes! Sigue comiendo, que se acaba el tiempo.",
+  ].join("\n"),
+};
+const KEY = "timesense.settings.v1";
+const $ = (id) => document.getElementById(id);
+
+let settings = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) || "{}") };
+let state = "idle";          // idle | running | paused | done
+let endAt = 0;               // ms timestamp when the meal ends (while running)
+let remainingMs = 0;         // ms left (kept while paused)
+let nextWarnAt = 0;          // ms of remaining time at which the next warning fires
+let phraseIndex = 0;
+let ticker = null;
+let wakeLock = null;
+
+// ---------- settings ----------
+function loadForm() {
+  $("name").value = settings.name;
+  $("duration").value = settings.duration;
+  $("interval").value = settings.interval;
+  $("rate").value = settings.rate;
+  $("announceRemaining").checked = settings.announceRemaining;
+  $("phrases").value = settings.phrases;
+}
+function saveForm() {
+  settings = {
+    name: $("name").value.trim(),
+    duration: clampNum($("duration").value, 1, 180, DEFAULTS.duration),
+    interval: clampNum($("interval").value, 0.5, 60, DEFAULTS.interval),
+    rate: clampNum($("rate").value, 0.6, 1.4, DEFAULTS.rate),
+    voice: $("voice").value,
+    announceRemaining: $("announceRemaining").checked,
+    phrases: $("phrases").value.trim() || DEFAULTS.phrases,
+  };
+  localStorage.setItem(KEY, JSON.stringify(settings));
+  if (state === "idle") render(settings.duration * 60000);
+}
+function clampNum(v, min, max, fallback) {
+  const n = parseFloat(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+document.querySelectorAll("#settings input, #settings select, #settings textarea")
+  .forEach((el) => el.addEventListener("change", saveForm));
+
+// ---------- voice ----------
+function spanishVoices() {
+  return speechSynthesis.getVoices().filter((v) => v.lang && v.lang.toLowerCase().startsWith("es"));
+}
+function fillVoices() {
+  const voices = spanishVoices();
+  const sel = $("voice");
+  sel.innerHTML = "";
+  if (!voices.length) {
+    sel.innerHTML = '<option value="">(voz en español por defecto)</option>';
+    return;
+  }
+  for (const v of voices) {
+    const o = document.createElement("option");
+    o.value = v.voiceURI;
+    o.textContent = `${v.name} (${v.lang})`;
+    sel.appendChild(o);
+  }
+  // Prefer the saved voice, else a Latin American one, else the first.
+  const pick = voices.find((v) => v.voiceURI === settings.voice)
+    || voices.find((v) => /es[-_](CO|MX|US|419)/i.test(v.lang))
+    || voices[0];
+  sel.value = pick.voiceURI;
+}
+function say(text) {
+  if (!("speechSynthesis" in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "es-ES";
+  const v = spanishVoices().find((x) => x.voiceURI === $("voice").value);
+  if (v) { u.voice = v; u.lang = v.lang; }
+  u.rate = settings.rate;
+  speechSynthesis.speak(u);
+}
+function chime() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    [660, 880].forEach((f, i) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = f; o.connect(g); g.connect(ctx.destination);
+      const t = ctx.currentTime + i * 0.18;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.3, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+      o.start(t); o.stop(t + 0.32);
+    });
+    setTimeout(() => ctx.close(), 1000);
+  } catch (_) {}
+}
+function show(text) {
+  $("message").textContent = text;
+  document.body.classList.add("flash");
+  setTimeout(() => document.body.classList.remove("flash"), 1500);
+}
+function phrases() {
+  return settings.phrases.split("\n").map((s) => s.trim()).filter(Boolean);
+}
+function minutesText(ms) {
+  const m = Math.ceil(ms / 60000);
+  return m === 1 ? "Queda un minuto." : `Quedan ${m} minutos.`;
+}
+function warn(ms) {
+  const list = phrases();
+  let text = list[phraseIndex % list.length];
+  phraseIndex++;
+  if (settings.name) text = `${settings.name}, ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
+  const spoken = settings.announceRemaining ? `${text} ${minutesText(ms)}` : text;
+  show(spoken);
+  chime();
+  setTimeout(() => say(spoken), 700);
+}
+
+// ---------- timer ----------
+function fmt(ms) {
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+function render(ms) {
+  $("clock").textContent = fmt(ms);
+  const total = settings.duration * 60000;
+  const frac = Math.max(0, Math.min(1, ms / total));
+  const bar = $("bar");
+  bar.style.width = `${frac * 100}%`;
+  bar.style.background = frac > 0.5 ? "var(--good)" : frac > 0.2 ? "var(--warn)" : "var(--bad)";
+  document.title = state === "running" ? `${fmt(ms)} · TimeSense` : "TimeSense · Hora de comer";
+}
+function tick() {
+  remainingMs = endAt - Date.now();
+  render(remainingMs);
+  if (remainingMs <= 0) return finish();
+  if (remainingMs <= nextWarnAt) {
+    warn(remainingMs);
+    nextWarnAt -= settings.interval * 60000;
+  }
+}
+function start() {
+  saveForm();
+  if (state === "idle" || state === "done") {
+    remainingMs = settings.duration * 60000;
+    nextWarnAt = remainingMs - settings.interval * 60000;
+    phraseIndex = 0;
+    const hi = settings.name ? `¡A comer, ${settings.name}! ` : "¡A comer! ";
+    const msg = `${hi}Tienes ${Math.round(settings.duration)} minutos.`;
+    show(msg);
+    say(msg);   // also unlocks speech on iPad/iPhone, which needs a tap first
+  }
+  endAt = Date.now() + remainingMs;
+  state = "running";
+  clearInterval(ticker);
+  ticker = setInterval(tick, 250);
+  $("sub").textContent = `Aviso cada ${settings.interval} min`;
+  updateButtons();
+  keepAwake();
+  tick();
+}
+function pause() {
+  if (state !== "running") return;
+  clearInterval(ticker);
+  remainingMs = endAt - Date.now();
+  state = "paused";
+  $("sub").textContent = "En pausa";
+  updateButtons();
+}
+function stop() {
+  clearInterval(ticker);
+  state = "idle";
+  speechSynthesis.cancel();
+  $("message").textContent = "";
+  $("sub").textContent = "Pulsa «Empezar» cuando se siente a la mesa.";
+  render(settings.duration * 60000);
+  updateButtons();
+  releaseWake();
+}
+function finish() {
+  clearInterval(ticker);
+  state = "done";
+  render(0);
+  const msg = settings.name ? `¡Se acabó el tiempo, ${settings.name}!` : "¡Se acabó el tiempo!";
+  show(msg);
+  chime();
+  setTimeout(() => say(msg), 700);
+  $("sub").textContent = "Comida terminada";
+  updateButtons();
+  releaseWake();
+}
+function updateButtons() {
+  $("start").textContent = state === "paused" ? "Seguir" : state === "done" ? "Otra vez" : "Empezar";
+  $("start").disabled = state === "running";
+  $("pause").disabled = state !== "running";
+  $("stop").disabled = state === "idle";
+  $("settings").open = false;
+}
+
+// Keep the tablet screen on while the meal runs (when supported).
+async function keepAwake() {
+  try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {}
+}
+function releaseWake() { try { wakeLock && wakeLock.release(); } catch (_) {} wakeLock = null; }
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && state === "running") keepAwake();
+});
+
+$("start").onclick = start;
+$("pause").onclick = pause;
+$("stop").onclick = stop;
+$("test").onclick = () => { saveForm(); warn(settings.duration * 60000 / 2); };
+
+loadForm();
+fillVoices();
+if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = fillVoices;
+render(settings.duration * 60000);
+</script>
+</body>
+</html>
