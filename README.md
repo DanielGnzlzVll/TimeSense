@@ -4,7 +4,7 @@ A meal timer for kids. During a meal it reminds the child, out loud and on scree
 
 ## Use it
 
-Open `index.html` in the browser of a tablet or phone placed at the table, tap **Empezar**, and leave the screen on.
+Open https://danielgnzlzvll.github.io/TimeSense/ (or `index.html`) in the browser of a tablet or phone placed at the table, tap **Empezar**, and leave the screen on.
 
 - The voice uses the device's built-in speech synthesis (Spanish voice), so no server or speaker on the homelab is needed.
 - On iPad/iPhone speech only works after a tap, which is why the first message is spoken when you press **Empezar**. Use **Probar voz** to check the volume.
